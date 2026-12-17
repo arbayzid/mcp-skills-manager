@@ -146,6 +146,8 @@ export class ConfigStore extends EventEmitter<{ change: [ConfigState] }> {
   private watcher: FSWatcher | null = null;
   /** The reload waiting on a burst of watch events to end; null when none is waiting. */
   private watchDebounce: NodeJS.Timeout | null = null;
+  /** Tail of the reload queue; reloads run one at a time, in call order. */
+  private reloadQueue: Promise<unknown> = Promise.resolve();
   /** Usage stats, authoritative in memory once loaded; flushed to usage.json (unwatched) after each record. */
   private readonly usage: UsageTracker;
   /** Absolute path to usage.json, at the dataDir root and outside the watched dirs so a write triggers no reload. */
@@ -210,8 +212,14 @@ export class ConfigStore extends EventEmitter<{ change: [ConfigState] }> {
    * @returns The new snapshot.
    */
   async reload(): Promise<ConfigState> {
-    await this.loadAll();
-    return this.snapshot();
+    // Serialized: a reload slower than the watch debounce must not overlap the
+    // next one, or the two loads interleave and each drops the other's state.
+    const run = this.reloadQueue.then(async () => {
+      await this.loadAll();
+      return this.snapshot();
+    });
+    this.reloadQueue = run.catch(() => undefined);
+    return run;
   }
 
   /**
@@ -1174,9 +1182,15 @@ export class ConfigStore extends EventEmitter<{ change: [ConfigState] }> {
 
   /** Replaces the in-memory settings, skills and workspaces with what is on disk. */
   private async loadAll(): Promise<void> {
-    this.settings = await this.loadSettings();
-    this.skills = await this.loadSkills();
-    this.workspaces = await this.loadWorkspaces();
+    // Loaded into locals and swapped in together, so a reader mid-load still
+    // sees the previous whole state, never a half-replaced one.
+    const settings = await this.loadSettings();
+    const skills = await this.loadSkills();
+    const { workspaces, workspaceFileNames } = await this.loadWorkspaces();
+    this.settings = settings;
+    this.skills = skills;
+    this.workspaces = workspaces;
+    this.workspaceFileNames = workspaceFileNames;
   }
 
   /**
@@ -1316,18 +1330,23 @@ export class ConfigStore extends EventEmitter<{ change: [ConfigState] }> {
   /**
    * Loads every `*.json` workspace config in the workspaces dir.
    *
-   * @returns The workspaces, keyed by slug.
+   * @returns The workspaces keyed by slug, and the file name each was read from, keyed the same way.
    *
    * @remarks
    * An invalid file is logged and skipped. A config whose slug differs from its file name is kept, with a
    * warning, and its file name is remembered so that saving and deleting it reach that file. When two files
    * declare one slug the first by file name is kept and the other is skipped with a warning.
    */
-  private async loadWorkspaces(): Promise<Map<string, WorkspaceConfig>> {
+  private async loadWorkspaces(): Promise<{
+    workspaces: Map<string, WorkspaceConfig>;
+    workspaceFileNames: Map<string, string>;
+  }> {
     const workspaces = new Map<string, WorkspaceConfig>();
-    this.workspaceFileNames = new Map();
+    // Local until loadAll swaps it in: a shared map cleared at load start is
+    // what let an overlapping load see this load's slugs as duplicates.
+    const workspaceFileNames = new Map<string, string>();
     if (!existsSync(this.workspacesDir)) {
-      return workspaces;
+      return { workspaces, workspaceFileNames };
     }
     const files = (await readdir(this.workspacesDir)).filter((f) => f.endsWith('.json'));
     for (const file of files.sort()) {
@@ -1337,17 +1356,17 @@ export class ConfigStore extends EventEmitter<{ change: [ConfigState] }> {
         if (`${config.slug}.json` !== file) {
           console.warn(`Workspace config ${fullPath} has slug "${config.slug}" that does not match its filename`);
         }
-        const earlier = this.workspaceFileNames.get(config.slug);
+        const earlier = workspaceFileNames.get(config.slug);
         if (earlier !== undefined) {
           console.warn(`Ignoring workspace config ${fullPath}: ${earlier} already declares the slug "${config.slug}"`);
           continue;
         }
         workspaces.set(config.slug, config);
-        this.workspaceFileNames.set(config.slug, file);
+        workspaceFileNames.set(config.slug, file);
       } catch (err) {
         console.error(`Ignoring invalid workspace config ${fullPath}: ${errorMessage(err)}`);
       }
     }
-    return workspaces;
+    return { workspaces, workspaceFileNames };
   }
 }
